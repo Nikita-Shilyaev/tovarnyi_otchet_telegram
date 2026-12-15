@@ -1,6 +1,7 @@
 """Telegram-бот товарного отчета (long polling).
 
 Команды:
+    /start     - приветствие, user_id (переслать разработчику для получения доступа) и список команд
     /updated   - дата обновления отчета из pipeline_state.csv (строка tovarnyi_otchet_tgbot)
     /report    - берет дату из pipeline_state.csv, находит на Drive папку с этой датой (ДД.ММ.ГГГГ)
                  и отправляет из нее один файл со всеми доступными филиалами
@@ -40,6 +41,13 @@ XLSX_MIMETYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.she
 API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
 POLL_TIMEOUT = 50  # сек, long polling
 
+DEVELOPER_USERNAME = "@nshilyaev"  # кому пересылать user_id для получения доступа
+COMMANDS_TEXT = ("Команды:\n"
+                 "/report - получить отчет\n"
+                 "/my_store - список доступных филиалов\n"
+                 "/updated - дата обновления данных")
+ERROR_TEXT = "Не удалось выполнить команду из-за технического сбоя. Попробуйте еще раз через несколько минут."
+
 logger = logging.getLogger("bot")
 
 
@@ -67,6 +75,15 @@ def send_document(chat_id: int, filename: str, data: bytes) -> None:
 def get_access(user_id: int) -> list[str]:
     """Филиалы пользователя из таблицы Users (по алфавиту); ['all'] - все филиалы; [] - нет доступа."""
     return read_access(get_drive_service(CREDS_PATH, TOKEN_PATH)).get(str(user_id), [])
+
+
+def handle_start(chat_id: int, user_id: int) -> None:
+    if get_access(user_id):
+        access_text = "Доступ к отчету у вас уже есть."
+    else:
+        access_text = ("Доступа к отчету пока нет. Чтобы его получить, перешлите это сообщение разработчику "
+                       f"{DEVELOPER_USERNAME} и укажите свой филиал.")
+    send_message(chat_id, f"Здравствуйте! Это бот товарного отчета.\n\nВаш user_id: {user_id}\n{access_text}\n\n{COMMANDS_TEXT}")
 
 
 def handle_updated(chat_id: int, user_id: int) -> None:
@@ -115,7 +132,7 @@ def handle_report(chat_id: int, user_id: int) -> None:
     send_document(chat_id, f"{combo_name(filials)}_{as_of}.xlsx", download_bytes(service, file_id).getvalue())
 
 
-HANDLERS = {"/updated": handle_updated, "/report": handle_report, "/my_store": handle_my_store}
+HANDLERS = {"/start": handle_start, "/updated": handle_updated, "/report": handle_report, "/my_store": handle_my_store}
 
 
 def handle_update(update: dict) -> None:
@@ -126,7 +143,12 @@ def handle_update(update: dict) -> None:
     command = text.split()[0].split("@")[0].lower()  # "/updated@bot_name" -> "/updated"
     handler = HANDLERS.get(command)
     if handler:
-        handler(message["chat"]["id"], message["from"]["id"])
+        chat_id = message["chat"]["id"]
+        try:
+            handler(chat_id, message["from"]["id"])
+        except Exception:
+            logger.exception("Ошибка команды %s", command)
+            send_message(chat_id, ERROR_TEXT)  # если и это не отправится, ошибку запишет run()
 
 
 def run() -> None:
