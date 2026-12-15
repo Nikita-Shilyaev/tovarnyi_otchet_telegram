@@ -150,6 +150,14 @@ def download_bytes(service, file_id):
     return buffer
 
 
+def get_file_version(service, file_id):
+    """Версия содержимого файла: md5, а для Google Таблиц (md5 у них нет) - время изменения."""
+    meta = service.files().get(
+        fileId=file_id, fields="md5Checksum, modifiedTime", supportsAllDrives=True
+    ).execute()
+    return meta.get("md5Checksum") or meta["modifiedTime"]
+
+
 def export_sheet_csv(service, file_id):
     """Экспортирует нативную Google Таблицу (первый лист) в CSV, возвращает текст."""
     return service.files().export_media(fileId=file_id, mimeType="text/csv").execute().decode("utf-8")

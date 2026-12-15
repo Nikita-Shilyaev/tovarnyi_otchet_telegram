@@ -17,7 +17,7 @@ Users ({филиал1}_{филиал2}_....xlsx, филиалы по алфав�
 Запуск:
     python app.py                  # MTD на последнюю дату в продажах
     python app.py --as-of 2026-10-03
-    python app.py --schedule       # висит в фоне и обновляет отчет сразу и далее каждые 24 часа
+    python app.py --schedule       # висит в фоне: обновляет отчет сразу, далее раз в час, если изменились источники
 """
 import argparse
 import csv
@@ -42,7 +42,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
 from drive_client import (download_bytes, export_sheet_csv, find_or_create_subfolder, get_drive_service,
-                          update_file_bytes, upload_bytes)
+                          get_file_version, update_file_bytes, upload_bytes)
 
 BASE_DIR = Path(__file__).parent
 logger = logging.getLogger("app")
@@ -60,6 +60,16 @@ REPORTS_FOLDER_ID = os.environ["REPORTS_FOLDER_ID"]  # папка, в котор
 PIPELINE_STATE_ID = os.environ["PIPELINE_STATE_ID"]
 USERS_SHEET_ID = os.environ["USERS_SHEET_ID"]  # Google Таблица доступов: user_id, access (филиал или all)
 ACCESS_ALL = "all"
+# источники отчета: при изменении любого из них отчет пересобирается (--schedule).
+# pipeline_state.csv сюда не входит: его меняет сам отчет и другие процессы
+SOURCES = {
+    "Sales_sku_target": SALES_SKU_ID,
+    "Ostatki_target": OSTATKI_ID,
+    "план": PLAN_ID,
+    "дневной план": DAILY_PLAN_ID,
+    "Users": USERS_SHEET_ID,
+}
+CHECK_INTERVAL_HOURS = 1
 XLSX_MIMETYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 CSV_MIMETYPE = "text/csv"
 
@@ -618,18 +628,38 @@ def update_report(as_of_arg: str = None) -> None:
     print(f"Продажи вне плана (не вошли в витрину): {in_period['сумма_со_скидкой'].sum() - out['факт_mtd'].sum():,.0f}")
 
 
+def update_if_changed(built: dict[str, str]) -> None:
+    """Обновляет отчет, если с прошлой успешной сборки изменился хотя бы один источник.
+
+    built - версии источников последней успешной сборки (меняется на месте). Версии снимаются до сборки:
+    если файл обновят во время нее, отчет пересоберется при следующей проверке. При ошибке built
+    не меняется, и следующая проверка повторит сборку.
+    """
+    service = get_drive_service(CREDS_PATH, TOKEN_PATH)
+    current = {name: get_file_version(service, file_id) for name, file_id in SOURCES.items()}
+    changed = [name for name, version in current.items() if built.get(name) != version]
+    if not changed:
+        logger.info("Источники не изменились, отчет не пересобирается")
+        return
+    logger.info("Обновление отчета, новые версии источников: %s", ", ".join(changed))
+    update_report()
+    built.update(current)
+
+
 def run_scheduler() -> None:
-    """Обновляет отчет каждые 24 часа. Ошибка в одном запуске не останавливает расписание."""
+    """Проверяет источники раз в час. Ошибка в одном запуске не останавливает расписание."""
     scheduler = BlockingScheduler()
-    scheduler.add_job(update_report, "interval", hours=24, next_run_time=datetime.now())  # первый запуск сразу
-    logger.info("Планировщик запущен: обновление отчета сразу и далее каждые 24 часа")
+    # версии хранятся в памяти: после перезапуска контейнера отчет собирается сразу
+    scheduler.add_job(update_if_changed, "interval", hours=CHECK_INTERVAL_HOURS, args=[{}],
+                      next_run_time=datetime.now())
+    logger.info("Планировщик запущен: обновление отчета сразу, далее проверка источников раз в %s ч", CHECK_INTERVAL_HOURS)
     scheduler.start()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--as-of", help="дата, по которую считать MTD (по умолчанию - последняя дата продаж)")
-    parser.add_argument("--schedule", action="store_true", help="обновлять отчет каждые 24 часа")
+    parser.add_argument("--schedule", action="store_true", help="раз в час проверять источники и обновлять отчет при изменениях")
     args = parser.parse_args()
     if args.schedule:
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
